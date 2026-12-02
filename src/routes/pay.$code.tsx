@@ -17,6 +17,7 @@ import {
   HelpCircle,
   Clock,
   Loader2,
+  RefreshCw,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -25,11 +26,20 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { toast } from "sonner";
 import {
   fetchPublicPayGate,
   gerarBoletoPublicPay,
   gerarPixPublicPay,
+  regenerarCobrancaPublicPay,
   verifyPublicPayAccess,
   type PublicPayGate,
   type PublicPayGuia,
@@ -38,6 +48,29 @@ import {
 import { formatCnpjInput } from "@/lib/concorrencia-api";
 import { buildWhatsAppSuporteUrl } from "@/lib/whatsapp-suporte";
 import { WhatsappFloatingButton } from "@/components/whatsapp-floating-button";
+
+function todayIsoLocal() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function addDaysIsoLocal(days: number) {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function formatIsoDateBr(iso: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
 
 const PAY_DOC_STORAGE_PREFIX = "pay-doc-verified:";
 
@@ -107,6 +140,14 @@ function PayPageRoute() {
   const [cobranca, setCobranca] = useState<PublicPayPage | null>(null);
   const [docInput, setDocInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
+  const [regenMeta, setRegenMeta] = useState<{
+    regeneravel: boolean;
+    tipoDocumento: "CPF" | "CNPJ";
+    empresa?: PublicPayGate["empresa"];
+    valor?: number;
+    descricao?: string;
+    message?: string;
+  } | null>(null);
 
   const tipoDocumento: "CPF" | "CNPJ" = gate?.tipoDocumento || gate?.empresa?.tipoDocumento || "CNPJ";
   const expectedDigits = tipoDocumento === "CPF" ? 11 : 14;
@@ -133,6 +174,8 @@ function PayPageRoute() {
       sessionStorage.setItem(payLegacyCnpjStorageKey(code), digits);
       setCobranca(res as PublicPayPage);
       setAuthError(null);
+      setErro(null);
+      setRegenMeta(null);
       return true;
     },
     [code],
@@ -145,12 +188,32 @@ function PayPageRoute() {
     setGate(null);
     setCobranca(null);
     setAuthError(null);
+    setRegenMeta(null);
 
     void fetchPublicPayGate(code).then(async (res) => {
       if (cancelled) return;
       setLoadingGate(false);
       if (!res.ok || !res.codigo) {
+        const tipo = (res.tipoDocumento || res.empresa?.tipoDocumento || "CNPJ") as "CPF" | "CNPJ";
         setErro(res.error || "Link inválido ou expirado");
+        if (res.regeneravel) {
+          setRegenMeta({
+            regeneravel: true,
+            tipoDocumento: tipo,
+            empresa: res.empresa
+              ? {
+                  razao: res.empresa.razao || (tipo === "CPF" ? "Fornecedor" : "Empresa"),
+                  cnpjMascarado: res.empresa.cnpjMascarado || "***",
+                  documentoMascarado:
+                    res.empresa.documentoMascarado || res.empresa.cnpjMascarado || "***",
+                  tipoDocumento: tipo,
+                }
+              : undefined,
+            valor: res.valor,
+            descricao: res.descricao,
+            message: res.message,
+          });
+        }
         return;
       }
 
@@ -208,7 +271,35 @@ function PayPageRoute() {
   }
 
   if (erro || !gate) {
-    return <LinkInvalido mensagem={erro || undefined} />;
+    return (
+      <LinkInvalido
+        code={code}
+        mensagem={erro || undefined}
+        regeneravel={Boolean(regenMeta?.regeneravel)}
+        tipoDocumento={regenMeta?.tipoDocumento || "CNPJ"}
+        empresa={regenMeta?.empresa}
+        valor={regenMeta?.valor}
+        descricao={regenMeta?.descricao}
+        hint={regenMeta?.message}
+        onRegenerado={(page) => {
+          setCobranca(page);
+          setGate({
+            codigo: page.codigo,
+            requiresCnpj: page.empresa.tipoDocumento !== "CPF",
+            requiresDocumento: true,
+            tipoDocumento: page.empresa.tipoDocumento || "CNPJ",
+            empresa: {
+              razao: page.empresa.razao,
+              cnpjMascarado: "***",
+              documentoMascarado: "***",
+              tipoDocumento: page.empresa.tipoDocumento || "CNPJ",
+            },
+          });
+          setErro(null);
+          setRegenMeta(null);
+        }}
+      />
+    );
   }
 
   if (!cobranca) {
@@ -351,6 +442,10 @@ function PayPage({
   const [selecionadas, setSelecionadas] = useState<string[]>([]);
   const [gerandoPix, setGerandoPix] = useState(false);
   const [gerandoBoleto, setGerandoBoleto] = useState(false);
+  const [regenOpen, setRegenOpen] = useState(false);
+  const [regenDate, setRegenDate] = useState(addDaysIsoLocal(3));
+  const [regenSubmitting, setRegenSubmitting] = useState(false);
+  const [regenError, setRegenError] = useState<string | null>(null);
 
   useEffect(() => {
     const focus = cobranca.focusGuiaId;
@@ -455,6 +550,42 @@ function PayPage({
     toast.success("Boleto gerado! Copie a linha digitável ou baixe o PDF.");
   };
 
+  const guiaVencidaSelecionada = guiasSelecionadas.some((g) => g.status === "vencido");
+
+  const regenerarComData = async () => {
+    if (!documento) {
+      toast.error("Sessão expirada. Recarregue a página e informe o documento novamente.");
+      return;
+    }
+    const minDate = todayIsoLocal();
+    const maxDate = addDaysIsoLocal(60);
+    setRegenError(null);
+    if (!regenDate || regenDate < minDate) {
+      setRegenError("Escolha uma data de vencimento a partir de hoje.");
+      return;
+    }
+    if (regenDate > maxDate) {
+      setRegenError("A data de vencimento deve ser em até 60 dias.");
+      return;
+    }
+    setRegenSubmitting(true);
+    try {
+      const res = await regenerarCobrancaPublicPay(code, documento, regenDate);
+      if (!res.ok || !res.guias) {
+        setRegenError(res.error || "Não foi possível gerar o novo pagamento.");
+        return;
+      }
+      onAtualizar(res as PublicPayPage);
+      setMetodo("boleto");
+      setRegenOpen(false);
+      toast.success("Novo boleto gerado com a data escolhida.");
+    } catch (e) {
+      setRegenError(e instanceof Error ? e.message : "Erro ao gerar novo pagamento");
+    } finally {
+      setRegenSubmitting(false);
+    }
+  };
+
   const copy = (txt: string, label: string) => {
     void navigator.clipboard.writeText(txt);
     toast.success(`${label} copiado!`);
@@ -496,6 +627,21 @@ function PayPage({
       </header>
 
       <main className="mx-auto max-w-5xl px-4 py-6">
+        {guiaVencidaSelecionada ? (
+          <div className="mb-5 flex flex-col gap-3 rounded-2xl border border-rose-200 bg-rose-50/80 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-rose-800">Boleto vencido ou expirado</p>
+              <p className="text-xs text-rose-700/90">
+                Gere um novo pagamento escolhendo a data em que deseja quitar.
+              </p>
+            </div>
+            <Button className="gap-2 shrink-0" onClick={() => setRegenOpen(true)}>
+              <RefreshCw className="h-4 w-4" />
+              Gerar Novo Pagamento
+            </Button>
+          </div>
+        ) : null}
+
         <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
           <div>
             <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
@@ -777,6 +923,77 @@ function PayPage({
         </footer>
       </main>
 
+      <Dialog open={regenOpen} onOpenChange={(v) => !regenSubmitting && setRegenOpen(v)}>
+        <DialogContent className="max-w-md gap-0 overflow-hidden border-0 p-0 sm:rounded-2xl">
+          <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 px-6 pb-5 pt-6 text-white">
+            <DialogHeader className="space-y-2 text-left">
+              <div className="mb-1 flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 backdrop-blur">
+                <CalendarClock className="h-5 w-5 text-emerald-300" />
+              </div>
+              <DialogTitle className="text-lg text-white">Gerar Novo Pagamento</DialogTitle>
+              <DialogDescription className="text-slate-300">
+                Escolha a nova data de vencimento do boleto para {cobranca.empresa.razao}.
+              </DialogDescription>
+            </DialogHeader>
+          </div>
+          <div className="space-y-4 px-6 py-5">
+            <div className="space-y-2">
+              <Label htmlFor="pay-regen-venc">Data de vencimento</Label>
+              <Input
+                id="pay-regen-venc"
+                type="date"
+                min={todayIsoLocal()}
+                max={addDaysIsoLocal(60)}
+                value={regenDate}
+                onChange={(e) => setRegenDate(e.target.value)}
+                disabled={regenSubmitting}
+                className="font-semibold"
+              />
+              <p className="text-xs text-slate-500">
+                Vencimento em{" "}
+                <span className="font-medium text-slate-700">{formatIsoDateBr(regenDate)}</span>
+              </p>
+              <div className="flex flex-wrap gap-2 pt-1">
+                {[
+                  { label: "Hoje", value: todayIsoLocal() },
+                  { label: "+3 dias", value: addDaysIsoLocal(3) },
+                  { label: "+7 dias", value: addDaysIsoLocal(7) },
+                  { label: "+15 dias", value: addDaysIsoLocal(15) },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    disabled={regenSubmitting}
+                    onClick={() => setRegenDate(opt.value)}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      regenDate === opt.value
+                        ? "border-slate-900 bg-slate-900 text-white"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {regenError ? (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+                {regenError}
+              </div>
+            ) : null}
+          </div>
+          <DialogFooter className="gap-2 border-t border-slate-100 bg-slate-50/80 px-6 py-4 sm:space-x-0">
+            <Button variant="outline" disabled={regenSubmitting} onClick={() => setRegenOpen(false)}>
+              Cancelar
+            </Button>
+            <Button className="gap-2" disabled={regenSubmitting} onClick={() => void regenerarComData()}>
+              {regenSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              {regenSubmitting ? "Gerando..." : "Confirmar e gerar boleto"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <WhatsappFloatingButton href={whatsappUrl} />
     </div>
   );
@@ -900,28 +1117,228 @@ function PayPagoLayout({
   );
 }
 
-function LinkInvalido({ mensagem }: { mensagem?: string }) {
+function LinkInvalido({
+  code,
+  mensagem,
+  regeneravel,
+  tipoDocumento = "CNPJ",
+  empresa,
+  valor,
+  descricao,
+  hint,
+  onRegenerado,
+}: {
+  code: string;
+  mensagem?: string;
+  regeneravel?: boolean;
+  tipoDocumento?: "CPF" | "CNPJ";
+  empresa?: PublicPayGate["empresa"];
+  valor?: number;
+  descricao?: string;
+  hint?: string;
+  onRegenerado?: (page: PublicPayPage) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [docInput, setDocInput] = useState("");
+  const [dataVencimento, setDataVencimento] = useState(addDaysIsoLocal(3));
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const expectedDigits = tipoDocumento === "CPF" ? 11 : 14;
+  const docLabel = tipoDocumento === "CPF" ? "CPF" : "CNPJ";
+  const docDigits = docInput.replace(/\D/g, "");
+  const minDate = todayIsoLocal();
+  const maxDate = addDaysIsoLocal(60);
+
   const whatsappUrl = buildWhatsAppSuporteUrl(
-    "Olá! Estou na página de pagamento CADBRASIL e preciso de ajuda com minha cobrança.",
+    `Olá! Estou na página de pagamento CADBRASIL (${code}) e preciso de ajuda com minha cobrança.`,
   );
 
+  const gerarNovo = async () => {
+    setFormError(null);
+    if (docDigits.length !== expectedDigits) {
+      setFormError(
+        tipoDocumento === "CPF"
+          ? "Informe o CPF completo (11 dígitos)."
+          : "Informe o CNPJ completo da empresa (14 dígitos).",
+      );
+      return;
+    }
+    if (!dataVencimento || dataVencimento < minDate) {
+      setFormError("Escolha uma data de vencimento a partir de hoje.");
+      return;
+    }
+    if (dataVencimento > maxDate) {
+      setFormError("A data de vencimento deve ser em até 60 dias.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await regenerarCobrancaPublicPay(code, docDigits, dataVencimento);
+      if (!res.ok || !res.guias) {
+        setFormError(res.error || "Não foi possível gerar o novo pagamento.");
+        return;
+      }
+      sessionStorage.setItem(payDocStorageKey(code), docDigits);
+      sessionStorage.setItem(payLegacyCnpjStorageKey(code), docDigits);
+      toast.success("Novo boleto gerado com sucesso");
+      setOpen(false);
+      onRegenerado?.(res as PublicPayPage);
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : "Erro ao gerar novo pagamento");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-      <Card className="max-w-md border-slate-200 shadow-sm">
-        <CardContent className="space-y-3 p-8 text-center">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-red-100 text-red-600">
-            <AlertTriangle className="h-6 w-6" />
+    <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-slate-50 via-white to-rose-50/40 px-4 py-10">
+      <Card className="w-full max-w-md border-slate-200/80 shadow-lg shadow-slate-200/50">
+        <CardContent className="space-y-4 p-8 text-center">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-100 text-rose-600 ring-8 ring-rose-50">
+            <AlertTriangle className="h-7 w-7" />
           </div>
-          <h1 className="text-lg font-bold text-slate-900">Link inválido ou expirado</h1>
-          <p className="text-sm text-slate-600">
-            {mensagem ||
-              "Este link de pagamento não existe, já foi quitado ou não está mais disponível."}
-          </p>
-          <p className="text-xs text-slate-500 pt-2">
-            Entre em contato com a equipe CADBRASIL pelo WhatsApp (11) 2122-0202.
-          </p>
+          <div className="space-y-2">
+            <h1 className="text-xl font-bold tracking-tight text-slate-900">
+              Link inválido ou expirado
+            </h1>
+            <p className="text-sm leading-relaxed text-slate-600">
+              {hint ||
+                mensagem ||
+                "Este link de pagamento não existe, já foi quitado ou não está mais disponível."}
+            </p>
+          </div>
+
+          {regeneravel && empresa ? (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-left text-sm">
+              <p className="font-semibold text-slate-900">{empresa.razao}</p>
+              <p className="mt-1 text-xs text-slate-500">
+                {docLabel}: <span className="font-mono">{empresa.documentoMascarado || empresa.cnpjMascarado}</span>
+              </p>
+              {descricao ? <p className="mt-1 text-xs text-slate-500">{descricao}</p> : null}
+              {typeof valor === "number" && valor > 0 ? (
+                <p className="mt-1 text-sm font-semibold tabular-nums text-slate-800">{fmtBRL(valor)}</p>
+              ) : null}
+              <p className="mt-1 text-[11px] uppercase tracking-wide text-slate-400">Cobrança #{code}</p>
+            </div>
+          ) : null}
+
+          {regeneravel ? (
+            <div className="space-y-2 pt-1">
+              <Button className="w-full gap-2" size="lg" onClick={() => setOpen(true)}>
+                <RefreshCw className="h-4 w-4" />
+                Gerar Novo Pagamento
+              </Button>
+              <p className="text-xs text-slate-500">
+                Escolha uma nova data de vencimento e emita o boleto na hora.
+              </p>
+            </div>
+          ) : (
+            <p className="pt-1 text-xs text-slate-500">
+              Entre em contato com a equipe CADBRASIL pelo WhatsApp (11) 2122-0202.
+            </p>
+          )}
         </CardContent>
       </Card>
+
+      <Dialog open={open} onOpenChange={(v) => !submitting && setOpen(v)}>
+        <DialogContent className="max-w-md gap-0 overflow-hidden border-0 p-0 sm:rounded-2xl">
+          <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 px-6 pb-5 pt-6 text-white">
+            <DialogHeader className="space-y-2 text-left">
+              <div className="mb-1 flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 backdrop-blur">
+                <CalendarClock className="h-5 w-5 text-emerald-300" />
+              </div>
+              <DialogTitle className="text-lg text-white">Gerar Novo Pagamento</DialogTitle>
+              <DialogDescription className="text-slate-300">
+                Confirme o {docLabel} e escolha até quando o boleto poderá ser pago.
+              </DialogDescription>
+            </DialogHeader>
+          </div>
+
+          <div className="space-y-4 px-6 py-5">
+            {empresa ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm">
+                <p className="font-medium text-slate-900">{empresa.razao}</p>
+                {typeof valor === "number" && valor > 0 ? (
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Valor: <span className="font-semibold tabular-nums text-slate-800">{fmtBRL(valor)}</span>
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="space-y-2">
+              <Label htmlFor="regen-doc">{docLabel} cadastrado</Label>
+              <Input
+                id="regen-doc"
+                inputMode="numeric"
+                autoComplete="off"
+                placeholder={tipoDocumento === "CPF" ? "000.000.000-00" : "00.000.000/0000-00"}
+                value={docInput}
+                onChange={(e) => setDocInput(formatDocumentoInput(e.target.value, tipoDocumento))}
+                disabled={submitting}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="regen-venc">Data de vencimento do boleto</Label>
+              <Input
+                id="regen-venc"
+                type="date"
+                min={minDate}
+                max={maxDate}
+                value={dataVencimento}
+                onChange={(e) => setDataVencimento(e.target.value)}
+                disabled={submitting}
+                className="font-semibold"
+              />
+              <p className="text-xs text-slate-500">
+                Vencimento em <span className="font-medium text-slate-700">{formatIsoDateBr(dataVencimento)}</span>
+                {" · "}permitido até {formatIsoDateBr(maxDate)}.
+              </p>
+              <div className="flex flex-wrap gap-2 pt-1">
+                {[
+                  { label: "Hoje", value: minDate },
+                  { label: "+3 dias", value: addDaysIsoLocal(3) },
+                  { label: "+7 dias", value: addDaysIsoLocal(7) },
+                  { label: "+15 dias", value: addDaysIsoLocal(15) },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setDataVencimento(opt.value)}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      dataVencimento === opt.value
+                        ? "border-slate-900 bg-slate-900 text-white"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {formError ? (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+                {formError}
+              </div>
+            ) : null}
+          </div>
+
+          <DialogFooter className="gap-2 border-t border-slate-100 bg-slate-50/80 px-6 py-4 sm:space-x-0">
+            <Button variant="outline" disabled={submitting} onClick={() => setOpen(false)}>
+              Cancelar
+            </Button>
+            <Button className="gap-2" disabled={submitting} onClick={() => void gerarNovo()}>
+              {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              {submitting ? "Gerando..." : "Confirmar e gerar boleto"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <WhatsappFloatingButton href={whatsappUrl} />
     </div>

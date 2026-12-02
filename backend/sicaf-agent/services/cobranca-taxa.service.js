@@ -174,30 +174,217 @@ function resolveTipoDocumentoCliente(documento) {
   return 'CNPJ';
 }
 
-async function getPublicPayGate(code) {
-  const ctx = await resolvePublicPayContext(code);
-  if (!ctx.ok) return ctx;
-
-  const { parsed, cliente } = ctx;
+function buildGateEmpresaPayload(cliente) {
   const tipoDocumento = resolveTipoDocumentoCliente(cliente.documento);
   const docMascarado = maskDocument(cliente.documento);
   const isCpf = tipoDocumento === 'CPF';
-
   return {
-    ok: true,
-    codigo: parsed.code,
-    requiresCnpj: !isCpf,
-    requiresDocumento: true,
     tipoDocumento,
+    isCpf,
     empresa: {
       razao: cliente.razao_social || cliente.nome_fantasia || (isCpf ? 'Fornecedor' : 'Empresa'),
       cnpjMascarado: docMascarado,
       documentoMascarado: docMascarado,
       tipoDocumento,
     },
-    message: isCpf
-      ? 'Informe o CPF cadastrado para acessar a página de pagamento.'
-      : 'Informe o CNPJ da empresa para acessar a página de pagamento.',
+  };
+}
+
+function isTaxaSicafPagaOuCancelada(status) {
+  const s = String(status || '').trim().toLowerCase();
+  return ['pago', 'paga', 'aprovado', 'aprovada', 'cancelado', 'cancelada', 'removido', 'removida'].includes(s);
+}
+
+/**
+ * Quando o link não abre (boleto expirado / sem pendência ativa), ainda permite
+ * identificar a cobrança para regenerar com nova data de vencimento.
+ */
+async function resolvePublicPayRegenTarget(code) {
+  const db = getDb();
+  if (!db) return { ok: false, error: 'Banco de dados não disponível' };
+
+  const parsed = parsePayCode(code);
+  if (!parsed) return { ok: false, error: 'Link de pagamento inválido' };
+
+  const clienteId = await resolveClienteIdFromPayCode(db, parsed);
+  if (!clienteId) return { ok: false, error: 'Cobrança não encontrada' };
+
+  const cliente = await db('clientes').where('id', clienteId).first();
+  if (!cliente) return { ok: false, error: 'Cliente não encontrado' };
+
+  if (parsed.type === 'taxa') {
+    const taxa = await db('taxas_sicaf').where('id', parsed.id).first();
+    if (!taxa) return { ok: false, error: 'Taxa não encontrada' };
+    if (isTaxaSicafPagaOuCancelada(taxa.status)) {
+      return {
+        ok: false,
+        regeneravel: false,
+        quitado: isPaidFinanceStatus(taxa.status),
+        error: isPaidFinanceStatus(taxa.status)
+          ? 'Esta cobrança já foi quitada.'
+          : 'Esta cobrança foi cancelada e não pode ser reemitida.',
+      };
+    }
+    return {
+      ok: true,
+      regeneravel: true,
+      db,
+      parsed,
+      clienteId,
+      cliente,
+      tipo: 'sicaf',
+      origemId: taxa.id,
+      valor: toNumber(taxa.valor),
+      descricao: taxa.descricao || 'Taxa SICAF',
+    };
+  }
+
+  if (parsed.type === 'pagamento') {
+    const pg = await db('pagamentos').where('id', parsed.id).whereNull('deleted_at').first();
+    if (!pg) return { ok: false, error: 'Cobrança não encontrada' };
+    if (isPaidFinanceStatus(pg.status)) {
+      return { ok: false, regeneravel: false, quitado: true, error: 'Esta cobrança já foi quitada.' };
+    }
+    if (isCanceledFinanceStatus(pg.status)) {
+      return { ok: false, regeneravel: false, error: 'Esta cobrança foi cancelada e não pode ser reemitida.' };
+    }
+
+    const origem = String(pg.origem || '').toLowerCase();
+    if (origem === 'sicaf' && pg.origem_id) {
+      const taxa = await db('taxas_sicaf').where('id', pg.origem_id).first();
+      if (taxa && !isTaxaSicafPagaOuCancelada(taxa.status)) {
+        return {
+          ok: true,
+          regeneravel: true,
+          db,
+          parsed,
+          clienteId,
+          cliente,
+          tipo: 'sicaf',
+          origemId: taxa.id,
+          valor: toNumber(taxa.valor || pg.valor),
+          descricao: taxa.descricao || pg.descricao || 'Taxa SICAF',
+        };
+      }
+    }
+    if (origem === 'manutencao' && pg.origem_id) {
+      return {
+        ok: true,
+        regeneravel: true,
+        db,
+        parsed,
+        clienteId,
+        cliente,
+        tipo: 'manutencao',
+        origemId: pg.origem_id,
+        valor: toNumber(pg.valor),
+        descricao: pg.descricao || 'Manutenção',
+      };
+    }
+    return {
+      ok: true,
+      regeneravel: true,
+      db,
+      parsed,
+      clienteId,
+      cliente,
+      tipo: 'personalizado',
+      origemId: pg.origem_id || pg.id,
+      pagamentoBase: pg,
+      valor: toNumber(pg.valor),
+      descricao: pg.descricao || 'Cobrança',
+    };
+  }
+
+  // Portal do cliente: primeira taxa SICAF em aberto, senão 1º boleto de manutenção.
+  const taxaAberta = await db('taxas_sicaf')
+    .where('cliente_id', clienteId)
+    .whereNotIn('status', ['Pago', 'Aprovado', 'Cancelado', 'Cancelada', 'Removido', 'pago', 'aprovado', 'cancelado'])
+    .orderBy('created_at', 'desc')
+    .first();
+  if (taxaAberta) {
+    return {
+      ok: true,
+      regeneravel: true,
+      db,
+      parsed,
+      clienteId,
+      cliente,
+      tipo: 'sicaf',
+      origemId: taxaAberta.id,
+      valor: toNumber(taxaAberta.valor),
+      descricao: taxaAberta.descricao || 'Taxa SICAF',
+    };
+  }
+
+  const boletoManut = await db('manutencao_boletos as mb')
+    .leftJoin('manutencoes as m', 'm.id', 'mb.manutencao_id')
+    .where('m.cliente_id', clienteId)
+    .whereNotIn('mb.status', ['Pago', 'Cancelado', 'pago', 'cancelado'])
+    .orderBy('mb.data_vencimento', 'asc')
+    .select('mb.id', 'mb.valor', 'mb.status')
+    .first();
+  if (boletoManut) {
+    return {
+      ok: true,
+      regeneravel: true,
+      db,
+      parsed,
+      clienteId,
+      cliente,
+      tipo: 'manutencao',
+      origemId: boletoManut.id,
+      valor: toNumber(boletoManut.valor),
+      descricao: 'Manutenção',
+    };
+  }
+
+  return { ok: false, regeneravel: false, error: 'Não há cobrança em aberto para regenerar neste link.' };
+}
+
+async function getPublicPayGate(code) {
+  const ctx = await resolvePublicPayContext(code);
+  if (ctx.ok) {
+    const { parsed, cliente } = ctx;
+    const { tipoDocumento, isCpf, empresa } = buildGateEmpresaPayload(cliente);
+
+    return {
+      ok: true,
+      codigo: parsed.code,
+      requiresCnpj: !isCpf,
+      requiresDocumento: true,
+      tipoDocumento,
+      empresa,
+      regeneravel: false,
+      message: isCpf
+        ? 'Informe o CPF cadastrado para acessar a página de pagamento.'
+        : 'Informe o CNPJ da empresa para acessar a página de pagamento.',
+    };
+  }
+
+  const soft = await resolvePublicPayRegenTarget(code);
+  if (soft.ok && soft.regeneravel) {
+    const { tipoDocumento, isCpf, empresa } = buildGateEmpresaPayload(soft.cliente);
+    return {
+      ok: false,
+      error: ctx.error || 'Link inválido ou expirado',
+      regeneravel: true,
+      codigo: soft.parsed.code,
+      requiresCnpj: !isCpf,
+      requiresDocumento: true,
+      tipoDocumento,
+      empresa,
+      valor: soft.valor,
+      descricao: soft.descricao,
+      message:
+        'O boleto anterior expirou ou não está mais disponível. Gere um novo pagamento escolhendo a data de vencimento.',
+    };
+  }
+
+  return {
+    ...ctx,
+    regeneravel: false,
+    ...(soft.quitado ? { quitado: true } : {}),
   };
 }
 
@@ -410,6 +597,148 @@ async function gerarBoletoPublicPay(code, documentoInput, guiaId) {
   const atualizado = await resolvePublicPayContext(code);
   if (!atualizado.ok) return atualizado;
   return buildPublicPayPagePayload(atualizado);
+}
+
+async function marcarPagamentosSubstituidosPublic(db, { tipo, origemId, novoPagamentoId }) {
+  if (!db || !origemId || !novoPagamentoId) return;
+  const substituivel = ['aguardando', 'gerado', 'expirado', 'vencido', 'pendente', 'erro'];
+  try {
+    await db('pagamentos')
+      .where({ origem: tipo, origem_id: origemId })
+      .whereNull('deleted_at')
+      .whereNot('id', novoPagamentoId)
+      .whereIn('status', substituivel)
+      .update({ status: 'expirado', updated_at: db.fn.now() });
+  } catch (e) {
+    console.warn('[PublicPay] marcarPagamentosSubstituidosPublic:', e.message);
+  }
+}
+
+/**
+ * Regenera boleto público com vencimento escolhido pelo pagador
+ * (usado quando o link/boleto anterior expirou).
+ */
+async function regenerarCobrancaPublicPay(code, documentoInput, dataVencimento) {
+  const digits = normalizeDocumentDigits(documentoInput);
+  if (digits.length !== 11 && digits.length !== 14) {
+    return { ok: false, error: 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido.' };
+  }
+
+  const soft = await resolvePublicPayRegenTarget(code);
+  if (!soft.ok || !soft.regeneravel) {
+    return {
+      ok: false,
+      error: soft.error || 'Não é possível gerar um novo pagamento para este link.',
+    };
+  }
+
+  const clienteDigits = normalizeDocumentDigits(soft.cliente.documento);
+  const tipoEsperado = resolveTipoDocumentoCliente(clienteDigits);
+  const tipoInformado = digits.length === 11 ? 'CPF' : 'CNPJ';
+  if (tipoInformado !== tipoEsperado) {
+    return {
+      ok: false,
+      error:
+        tipoEsperado === 'CPF'
+          ? 'Este link é de pessoa física. Informe o CPF cadastrado (11 dígitos).'
+          : 'Este link é de pessoa jurídica. Informe o CNPJ cadastrado (14 dígitos).',
+    };
+  }
+  if (!clienteDigits || clienteDigits !== digits) {
+    return {
+      ok: false,
+      error:
+        tipoEsperado === 'CPF'
+          ? 'CPF não confere com o cadastro desta cobrança.'
+          : 'CNPJ não confere com o cadastro desta cobrança.',
+    };
+  }
+
+  const vencRaw = String(dataVencimento || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(vencRaw)) {
+    return { ok: false, error: 'Informe a data de vencimento no formato AAAA-MM-DD.' };
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const [y, m, d] = vencRaw.split('-').map(Number);
+  const venc = new Date(y, m - 1, d);
+  if (Number.isNaN(venc.getTime()) || venc < today) {
+    return { ok: false, error: 'A data de vencimento deve ser hoje ou uma data futura.' };
+  }
+  const max = new Date(today);
+  max.setDate(max.getDate() + 60);
+  if (venc > max) {
+    return { ok: false, error: 'Escolha uma data de vencimento em até 60 dias.' };
+  }
+
+  const pagamentosService = require('./pagamentos.service');
+  let result;
+
+  if (soft.tipo === 'sicaf') {
+    result = await pagamentosService.gerarBoletoSicaf({
+      taxaId: soft.origemId,
+      clienteId: soft.clienteId,
+      allowCustomDueDate: true,
+      dataVencimento: vencRaw,
+    });
+  } else if (soft.tipo === 'manutencao') {
+    result = await pagamentosService.gerarBoletoManutencao({
+      boletoId: soft.origemId,
+      clienteId: soft.clienteId,
+      allowCustomDueDate: true,
+      dataVencimento: vencRaw,
+    });
+  } else {
+    const base = soft.pagamentoBase || {};
+    result = await pagamentosService.gerarCobrancaPersonalizada({
+      clienteId: soft.clienteId,
+      valor: soft.valor,
+      formaPagamento: 'boleto',
+      descricao: soft.descricao,
+      origem: base.origem || 'personalizado',
+      origemId: base.origem_id || soft.origemId,
+      allowCustomDueDate: true,
+      dataVencimento: vencRaw,
+    });
+  }
+
+  if (!result?.ok) {
+    console.error('[PublicPay] Falha ao regenerar cobrança:', result?.error);
+    return { ok: false, error: result?.error || 'Não foi possível gerar o novo pagamento.' };
+  }
+
+  await marcarPagamentosSubstituidosPublic(soft.db, {
+    tipo: soft.tipo === 'personalizado' ? soft.pagamentoBase?.origem || 'personalizado' : soft.tipo,
+    origemId: soft.origemId,
+    novoPagamentoId: result.pagamentoId,
+  });
+
+  // Após regenerar, o contexto normal deve voltar a abrir com a nova guia.
+  const atualizado = await resolvePublicPayContext(code);
+  if (atualizado.ok) {
+    const page = buildPublicPayPagePayload(atualizado);
+    return { ...page, regenerado: true, novoVencimento: result.vencimento || vencRaw };
+  }
+
+  // Fallback: monta payload mínimo autenticando pelo documento.
+  const auth = await authenticatePublicPay(code, digits);
+  if (auth.ok) return { ...buildPublicPayPagePayload(auth.ctx), regenerado: true };
+
+  return {
+    ok: true,
+    regenerado: true,
+    codigo: soft.parsed.code,
+    novoVencimento: result.vencimento || vencRaw,
+    pagamento: {
+      linhaDigitavel: result.barcode || null,
+      linkBoleto: result.link || null,
+      linkPdf: result.pdf || null,
+      pixCopiaCola: null,
+      pixQrImage: null,
+      formaPagamento: 'Boleto',
+    },
+    message: 'Novo boleto gerado. Recarregue a página se os dados não aparecerem.',
+  };
 }
 
 function buildPublicPayPagePayload(ctx) {
@@ -1551,6 +1880,7 @@ module.exports = {
   getPublicPayPage,
   gerarPixPublicPay,
   gerarBoletoPublicPay,
+  regenerarCobrancaPublicPay,
   buildPayLink,
   buildPayCode,
   parsePayCode,

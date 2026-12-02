@@ -76,14 +76,26 @@ export type PublicPayGate = {
     tipoDocumento?: "CPF" | "CNPJ";
   };
   message?: string;
+  regeneravel?: boolean;
+  valor?: number;
+  descricao?: string;
 };
 
 export async function fetchPublicPayGate(code: string): Promise<{
   ok: boolean;
   error?: string;
+  regeneravel?: boolean;
+  valor?: number;
+  descricao?: string;
 } & Partial<PublicPayGate>> {
   const res = await apiFetch(`/api/public/pay/${encodeURIComponent(code)}`, { auth: false });
-  return (await res.json()) as { ok: boolean; error?: string } & Partial<PublicPayGate>;
+  return (await res.json()) as {
+    ok: boolean;
+    error?: string;
+    regeneravel?: boolean;
+    valor?: number;
+    descricao?: string;
+  } & Partial<PublicPayGate>;
 }
 
 export async function verifyPublicPayAccess(
@@ -136,6 +148,31 @@ export async function gerarBoletoPublicPay(
     body: JSON.stringify({ documento, guiaId: guiaId || undefined }),
   });
   return (await res.json()) as { ok: boolean; error?: string } & Partial<PublicPayPage>;
+}
+
+/** Regenera boleto com nova data quando o link/boleto anterior expirou. */
+export async function regenerarCobrancaPublicPay(
+  code: string,
+  documento: string,
+  dataVencimento: string,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  regenerado?: boolean;
+  novoVencimento?: string;
+} & Partial<PublicPayPage>> {
+  const res = await apiFetch(`/api/public/pay/${encodeURIComponent(code)}/regenerar`, {
+    method: "POST",
+    auth: false,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ documento, dataVencimento }),
+  });
+  return (await res.json()) as {
+    ok: boolean;
+    error?: string;
+    regenerado?: boolean;
+    novoVencimento?: string;
+  } & Partial<PublicPayPage>;
 }
 
 /** @deprecated Use fetchPublicPayGate + verifyPublicPayAccess */
